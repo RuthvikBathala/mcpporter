@@ -15,6 +15,7 @@ type Provider interface {
 	Version() string
 	Uptime() time.Duration
 	ToolCount() int
+	SkillCount() int
 	CacheStats() cache.Stats
 	UpstreamHealth() map[string]bool
 }
@@ -24,6 +25,7 @@ type Status struct {
 	Version   string          `json:"version"`
 	Uptime    string          `json:"uptime"`
 	Tools     int             `json:"tools"`
+	Skills    int             `json:"skills"`
 	Upstreams map[string]bool `json:"upstreams"`
 	Cache     cache.Stats     `json:"cache"`
 }
@@ -47,6 +49,7 @@ func New(addr string, p Provider) *Server {
 			Version:   p.Version(),
 			Uptime:    p.Uptime().Round(time.Second).String(),
 			Tools:     p.ToolCount(),
+			Skills:    p.SkillCount(),
 			Upstreams: p.UpstreamHealth(),
 			Cache:     p.CacheStats(),
 		}

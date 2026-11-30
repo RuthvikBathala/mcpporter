@@ -23,7 +23,7 @@ mcpporter sits between your MCP clients and your upstream servers and fixes that
                                   /healthz /status
 ```
 
-- **One endpoint** — clients connect once; the gateway aggregates `tools/list` across all upstreams (with collision-safe `server__tool` prefixing).
+- **One endpoint** — clients connect once; the gateway aggregates `tools/list` across all upstreams (with collision-safe `server__tool` prefixing), plus their Skills over MCP (`skills/list`, SEP-2640) as `server-skill` with the skill files served through `resources/read`.
 - **Secrets stay server-side** — upstream API keys are injected from the gateway's environment (`${GITHUB_TOKEN}`); clients never hold them.
 - **Caching** — repeated tool calls are served from cache with per-route TTLs.
 - **Audit log** — every call is logged as JSONL (arguments are hashed, never stored raw).
@@ -39,7 +39,7 @@ go build -o /tmp/echo-server ./examples/echo-server
 
 # Check your config and upstream connectivity
 /tmp/mcpporter validate --config examples/gate.yaml
-# ✓ demo                 2 tools
+# ✓ demo                 2 tools, 0 skills
 
 # Start the gateway (MCP over stdio, admin on :18080)
 /tmp/mcpporter serve --config examples/gate.yaml
@@ -121,13 +121,40 @@ mcpporter version
 
 `--debug` dumps JSON-RPC frames to stderr with secret-like values redacted.
 
+## Skills over MCP (SEP-2640)
+
+Servers that publish Agent Skills (a `SKILL.md` plus supporting files, announced 24 Nov 2026
+and now in public beta in Claude/Claude Code) have their skills aggregated by the gateway
+alongside their tools:
+
+- `skills/list` returns every exposed skill, renamed `<upstream>-<skill>` (e.g. a `pdf`
+  skill on upstream `docs` appears as `docs-pdf`). The hyphen form is required: SEP-2640
+  skill names allow only lowercase letters, digits, and hyphens, so the `__` tool separator
+  would be invalid. Skill `skill://` URIs are rewritten to match the renamed skill.
+- `skills/get` returns one skill entry by its gateway `skill://` URI.
+- `resources/list` / `resources/read` serve the skill files, so clients can actually load a
+  skill's `SKILL.md` and references. Only files from an exposed skill's manifest are readable.
+- The gateway advertises the `resources` capability and the `io.modelcontextprotocol/skills`
+  extension in `initialize`; `/status` reports the skill count.
+- The same route globs that gate tools gate skills: a skill whose renamed name matches no
+  route stays hidden. Upstreams without skills support (they answer `skills/list` with
+  method-not-found) contribute nothing and do not break the gateway.
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"skills/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"skill://docs-pdf/SKILL.md"}}' \
+| /tmp/mcpporter serve --config examples/gate.yaml 2>/dev/null
+```
+
 ## Admin API
 
 - `GET /healthz` → `{"ok":true}`
-- `GET /status` → version, uptime, tool count, per-upstream health, cache stats:
+- `GET /status` → version, uptime, tool and skill counts, per-upstream health, cache stats:
 
 ```json
-{"version":"0.1.0","uptime":"2h3m4s","tools":42,
+{"version":"0.1.0","uptime":"2h3m4s","tools":42,"skills":3,
  "upstreams":{"github":true,"remote":false},
  "cache":{"hits":120,"misses":35,"size":28}}
 ```
@@ -143,7 +170,9 @@ internal/
                     (dual-era: stateless 2026-07-28 via server/discover,
                     legacy handshake + sessions), and legacy SSE transports
   proxy/            gateway core: aggregation, prefixing, routing, cache,
-                    rate limiting, audit, debug redaction; stdio + HTTP serving
+                    rate limiting, audit, debug redaction; Skills over MCP
+                    aggregation (skills/list, skills/get, skill resources);
+                    stdio + HTTP serving
   cache/            TTL cache keyed by (tool, canonical args hash)
   audit/            append-only JSONL audit log (args hashed, never raw)
   ratelimit/        per-tool token buckets

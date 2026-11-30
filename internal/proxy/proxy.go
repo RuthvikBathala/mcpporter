@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -31,34 +32,54 @@ type toolRef struct {
 	route    config.RouteConfig
 }
 
+// skillRef maps a gateway-visible skill name to its upstream and the
+// skill's original skill:// URI.
+type skillRef struct {
+	upstream    string
+	originalURI string
+}
+
+// skillFileRef maps a gateway-visible skill file URI to its upstream
+// and the file's original skill:// URI.
+type skillFileRef struct {
+	upstream string
+	original string
+}
+
 // Gateway is an MCP server that proxies to upstream MCP servers.
 type Gateway struct {
-	cfg      *config.Config
-	clients  map[string]upstream.Client
-	mu       sync.RWMutex // guards tools and toolDefs
-	tools    map[string]toolRef
-	toolDefs map[string]mcp.Tool
-	cache    *cache.Cache
-	audit    *audit.Logger
-	limiters map[string]*ratelimit.Limiter // keyed by route pattern
-	started  time.Time
-	version  string
-	debug    bool
+	cfg        *config.Config
+	clients    map[string]upstream.Client
+	mu         sync.RWMutex // guards tools, toolDefs, skills, skillDefs, skillFiles
+	tools      map[string]toolRef
+	toolDefs   map[string]mcp.Tool
+	skills     map[string]skillRef
+	skillDefs  map[string]mcp.Skill
+	skillFiles map[string]skillFileRef
+	cache      *cache.Cache
+	audit      *audit.Logger
+	limiters   map[string]*ratelimit.Limiter // keyed by route pattern
+	started    time.Time
+	version    string
+	debug      bool
 }
 
 // New builds a gateway from cfg. Upstream clients are dialed lazily by
 // Connect; construct with New, then Connect, then Serve*.
 func New(cfg *config.Config, auditLog *audit.Logger, version string) *Gateway {
 	g := &Gateway{
-		cfg:      cfg,
-		clients:  map[string]upstream.Client{},
-		tools:    map[string]toolRef{},
-		cache:    cache.New(),
-		audit:    auditLog,
-		limiters: map[string]*ratelimit.Limiter{},
-		started:  time.Now(),
-		version:  version,
-		debug:    cfg.Gate.Debug,
+		cfg:        cfg,
+		clients:    map[string]upstream.Client{},
+		tools:      map[string]toolRef{},
+		skillDefs:  map[string]mcp.Skill{},
+		skills:     map[string]skillRef{},
+		skillFiles: map[string]skillFileRef{},
+		cache:      cache.New(),
+		audit:      auditLog,
+		limiters:   map[string]*ratelimit.Limiter{},
+		started:    time.Now(),
+		version:    version,
+		debug:      cfg.Gate.Debug,
 	}
 	for _, r := range cfg.Routes {
 		if r.RateLimit != nil {
@@ -92,7 +113,10 @@ func (g *Gateway) Connect(ctx context.Context) error {
 		}
 		g.clients[u.Name] = c
 	}
-	return g.RefreshTools(ctx)
+	if err := g.RefreshTools(ctx); err != nil {
+		return err
+	}
+	return g.RefreshSkills(ctx)
 }
 
 // RefreshTools rebuilds the aggregated tool catalog from all upstreams.
@@ -127,6 +151,129 @@ func (g *Gateway) RefreshTools(ctx context.Context) error {
 	g.toolDefs = defs
 	g.mu.Unlock()
 	return nil
+}
+
+// RefreshSkills rebuilds the aggregated skill catalog from all
+// upstreams (SEP-2640, Skills over MCP). Skills are renamed
+// <upstream>-<name> and their skill:// URIs rewritten to match, and
+// only skills matching at least one route are exposed. Upstreams
+// without skills support contribute nothing; a skill whose URIs are
+// not under its own skill:// prefix is skipped — it cannot be
+// namespaced safely.
+func (g *Gateway) RefreshSkills(ctx context.Context) error {
+	index := map[string]skillRef{}
+	defs := map[string]mcp.Skill{}
+	files := map[string]skillFileRef{}
+	for _, u := range g.cfg.Upstreams {
+		c := g.clients[u.Name]
+		skills, err := c.ListSkills(ctx)
+		if err != nil {
+			return fmt.Errorf("upstream %q skills/list: %w", u.Name, err)
+		}
+		for _, s := range skills {
+			name := s.SkillName()
+			if name == "" {
+				continue
+			}
+			gwName := gatewaySkillName(u.Name, name)
+			if g.matchRoute(gwName) == nil {
+				// No route matches: the skill stays hidden from clients.
+				continue
+			}
+			renamed, uriMap, ok := renameSkill(s, gwName)
+			if !ok {
+				continue
+			}
+			index[gwName] = skillRef{upstream: u.Name, originalURI: s.URI}
+			defs[gwName] = renamed
+			for newURI, origURI := range uriMap {
+				files[newURI] = skillFileRef{upstream: u.Name, original: origURI}
+			}
+		}
+	}
+	g.mu.Lock()
+	g.skills = index
+	g.skillDefs = defs
+	g.skillFiles = files
+	g.mu.Unlock()
+	return nil
+}
+
+// gatewaySkillName namespaces a skill as <upstream>-<name>. SEP-2640
+// (via the Agent Skills spec) allows only lowercase letters, digits,
+// and hyphens in skill names, so the tool separator ("__") is unusable
+// here and the upstream name is sanitized to that alphabet.
+func gatewaySkillName(upstream, name string) string {
+	if sanitized := sanitizeSkillName(upstream); sanitized != "" {
+		return sanitized + "-" + name
+	}
+	return "upstream-" + name
+}
+
+// sanitizeSkillName lowercases s and rewrites every run of characters
+// outside [a-z0-9-] as a single hyphen, trimming leading/trailing
+// hyphens.
+func sanitizeSkillName(s string) string {
+	s = strings.ToLower(s)
+	var b strings.Builder
+	lastDash := true // avoid a leading hyphen
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+			lastDash = r == '-'
+		} else if !lastDash {
+			b.WriteRune('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// renameSkill rewrites a skill's gateway-visible name and skill://
+// URIs. The skill path becomes the gateway name, so the last path
+// segment still equals the frontmatter name (SEP-2640). It returns the
+// renamed skill plus a renamed-URI -> original-URI map for
+// resources/read routing, or ok=false when a URI is not under the
+// skill's own skill:// prefix.
+func renameSkill(s mcp.Skill, gwName string) (mcp.Skill, map[string]string, bool) {
+	prefix := strings.TrimSuffix(s.URI, "/SKILL.md")
+	if prefix == s.URI || !strings.HasPrefix(prefix, "skill://") {
+		return mcp.Skill{}, nil, false
+	}
+	rewrite := func(uri string) (string, bool) {
+		rel, ok := strings.CutPrefix(uri, prefix+"/")
+		if !ok {
+			return "", false
+		}
+		return "skill://" + gwName + "/" + rel, true
+	}
+	renamed := s
+	newURI, ok := rewrite(s.URI)
+	if !ok {
+		return mcp.Skill{}, nil, false
+	}
+	uriMap := map[string]string{newURI: s.URI}
+	renamed.URI = newURI
+	frontmatter := make(map[string]any, len(s.Frontmatter))
+	for k, v := range s.Frontmatter {
+		frontmatter[k] = v
+	}
+	frontmatter["name"] = gwName
+	renamed.Frontmatter = frontmatter
+	if !s.Resources.Dynamic {
+		files := make([]mcp.SkillResource, 0, len(s.Resources.Files))
+		for _, f := range s.Resources.Files {
+			newFileURI, ok := rewrite(f.URI)
+			if !ok {
+				return mcp.Skill{}, nil, false
+			}
+			uriMap[newFileURI] = f.URI
+			f.URI = newFileURI
+			files = append(files, f)
+		}
+		renamed.Resources.Files = files
+	}
+	return renamed, uriMap, true
 }
 
 // matchRoute returns the first route whose glob matches name.
@@ -229,7 +376,17 @@ func (g *Gateway) handleRequest(ctx context.Context, req *mcp.Request, client st
 		return mcp.NewResultResponse(req.ID, mcp.InitializeResult{
 			ProtocolVersion: mcp.ProtocolVersion,
 			ServerInfo:      mcp.ServerInfo{Name: gatewayName(), Version: g.version},
-			Capabilities:    mcp.Capabilities{Tools: map[string]any{}},
+			Capabilities: mcp.Capabilities{
+				Tools:     map[string]any{},
+				Resources: map[string]any{},
+				Extensions: map[string]any{
+					// Skills over MCP (SEP-2640). An empty object means
+					// skills support without directory reading; the
+					// gateway serves skill files through resources/read
+					// but does not implement resources/directory/read.
+					mcp.SkillsExtensionID: map[string]any{},
+				},
+			},
 		})
 	case "ping":
 		return mcp.NewResultResponse(req.ID, map[string]any{})
@@ -237,6 +394,14 @@ func (g *Gateway) handleRequest(ctx context.Context, req *mcp.Request, client st
 		return g.handleToolsList(req)
 	case "tools/call":
 		return g.handleToolsCall(ctx, req, client)
+	case "skills/list":
+		return g.handleSkillsList(req)
+	case "skills/get":
+		return g.handleSkillsGet(req)
+	case "resources/list":
+		return g.handleResourcesList(req)
+	case "resources/read":
+		return g.handleResourcesRead(ctx, req)
 	default:
 		return mcp.NewErrorResponse(req.ID, mcp.ErrMethodNotFound, "method not found: "+req.Method)
 	}
@@ -252,6 +417,102 @@ func (g *Gateway) handleToolsList(req *mcp.Request) *mcp.Response {
 		tools = append(tools, t)
 	}
 	return mcp.NewResultResponse(req.ID, mcp.ToolsListResult{Tools: tools})
+}
+
+// handleSkillsList returns the aggregated skill catalog. Skills are
+// served from the catalog built by RefreshSkills, so this is a local
+// read with no upstream round trip.
+func (g *Gateway) handleSkillsList(req *mcp.Request) *mcp.Response {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	names := make([]string, 0, len(g.skillDefs))
+	for name := range g.skillDefs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	skills := make([]mcp.Skill, 0, len(names))
+	for _, name := range names {
+		skills = append(skills, g.skillDefs[name])
+	}
+	return mcp.NewResultResponse(req.ID, mcp.SkillsListResult{Skills: skills})
+}
+
+// handleSkillsGet returns one skill entry by its gateway skill:// URI.
+func (g *Gateway) handleSkillsGet(req *mcp.Request) *mcp.Response {
+	var params mcp.GetSkillParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "invalid params: "+err.Error())
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, s := range g.skillDefs {
+		if s.URI == params.URI {
+			return mcp.NewResultResponse(req.ID, s)
+		}
+	}
+	return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "unknown skill: "+params.URI)
+}
+
+// handleResourcesList returns the skill files the gateway serves:
+// one resource per file in every exposed skill's manifest.
+func (g *Gateway) handleResourcesList(req *mcp.Request) *mcp.Response {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	uris := make([]string, 0, len(g.skillFiles))
+	for uri := range g.skillFiles {
+		uris = append(uris, uri)
+	}
+	sort.Strings(uris)
+	resources := make([]mcp.Resource, 0, len(uris))
+	for _, uri := range uris {
+		resources = append(resources, mcp.Resource{
+			URI:      uri,
+			Name:     uri[strings.LastIndex(uri, "/")+1:],
+			MimeType: mimeTypeForSkillFile(uri),
+		})
+	}
+	return mcp.NewResultResponse(req.ID, mcp.ResourcesListResult{Resources: resources})
+}
+
+// handleResourcesRead reads one skill file from the upstream that
+// owns it. Only URIs from an exposed skill's manifest are readable.
+func (g *Gateway) handleResourcesRead(ctx context.Context, req *mcp.Request) *mcp.Response {
+	var params mcp.ReadResourceParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "invalid params: "+err.Error())
+	}
+	g.mu.RLock()
+	ref, ok := g.skillFiles[params.URI]
+	g.mu.RUnlock()
+	if !ok {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "unknown resource: "+params.URI)
+	}
+	result, err := g.clients[ref.upstream].ReadResource(ctx, ref.original)
+	if err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInternal, "upstream error: "+err.Error())
+	}
+	return mcp.NewResultResponse(req.ID, result)
+}
+
+// mimeTypeForSkillFile guesses a resource's MIME type from its file
+// extension; unknown extensions report no MIME type.
+func mimeTypeForSkillFile(uri string) string {
+	ext := ""
+	if i := strings.LastIndex(uri, "."); i >= 0 {
+		ext = strings.ToLower(uri[i:])
+	}
+	switch ext {
+	case ".md":
+		return "text/markdown"
+	case ".txt":
+		return "text/plain"
+	case ".json":
+		return "application/json"
+	case ".py":
+		return "text/x-python"
+	default:
+		return ""
+	}
 }
 
 func (g *Gateway) handleToolsCall(ctx context.Context, req *mcp.Request, clientID string) *mcp.Response {
@@ -350,6 +611,13 @@ func (g *Gateway) ToolCount() int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return len(g.tools)
+}
+
+// SkillCount returns the number of aggregated skills.
+func (g *Gateway) SkillCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.skills)
 }
 
 // Uptime returns how long the gateway has been running.

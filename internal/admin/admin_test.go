@@ -15,6 +15,7 @@ type fakeProvider struct{}
 func (fakeProvider) Version() string         { return "test-1.0" }
 func (fakeProvider) Uptime() time.Duration   { return 90 * time.Second }
 func (fakeProvider) ToolCount() int          { return 7 }
+func (fakeProvider) SkillCount() int         { return 2 }
 func (fakeProvider) CacheStats() cache.Stats { return cache.Stats{Hits: 3, Misses: 1, Size: 2} }
 func (fakeProvider) UpstreamHealth() map[string]bool {
 	return map[string]bool{"demo": true, "down": false}
@@ -47,7 +48,7 @@ func TestStatus(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Version != "test-1.0" || st.Tools != 7 {
+	if st.Version != "test-1.0" || st.Tools != 7 || st.Skills != 2 {
 		t.Errorf("status = %+v", st)
 	}
 	if !st.Upstreams["demo"] || st.Upstreams["down"] {

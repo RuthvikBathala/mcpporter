@@ -32,6 +32,12 @@ type Client interface {
 	ListTools(ctx context.Context) ([]mcp.Tool, error)
 	// CallTool invokes a tool by its upstream (unprefixed) name.
 	CallTool(ctx context.Context, name string, args map[string]any) (*mcp.CallToolResult, error)
+	// ListSkills returns the upstream's skills (SEP-2640). Upstreams
+	// without skills support return an empty list and no error.
+	ListSkills(ctx context.Context) ([]mcp.Skill, error)
+	// ReadResource reads one resource by URI. Skill files are served
+	// through resources/read (SEP-2640).
+	ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error)
 	// Close releases the connection.
 	Close() error
 	// Healthy reports whether the last interaction succeeded.
@@ -252,6 +258,37 @@ func (c *stdioClient) CallTool(ctx context.Context, name string, args map[string
 	return &out, nil
 }
 
+func (c *stdioClient) ListSkills(ctx context.Context) ([]mcp.Skill, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "skills/list", nil)
+	if err != nil {
+		if errMethodNotFound(err) {
+			return nil, nil // skills unsupported: not an error
+		}
+		c.healthy.Store(false)
+		return nil, err
+	}
+	var out mcp.SkillsListResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out.Skills, nil
+}
+
+func (c *stdioClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "resources/read", mcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	var out mcp.ReadResourceResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return &out, nil
+}
+
 func (c *stdioClient) Close() error {
 	_ = c.stdin.Close()
 	<-c.done
@@ -447,6 +484,37 @@ func (c *sseClient) CallTool(ctx context.Context, name string, args map[string]a
 	return &out, nil
 }
 
+func (c *sseClient) ListSkills(ctx context.Context) ([]mcp.Skill, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "skills/list", nil)
+	if err != nil {
+		if errMethodNotFound(err) {
+			return nil, nil // skills unsupported: not an error
+		}
+		c.healthy.Store(false)
+		return nil, err
+	}
+	var out mcp.SkillsListResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out.Skills, nil
+}
+
+func (c *sseClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "resources/read", mcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	var out mcp.ReadResourceResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return &out, nil
+}
+
 func (c *sseClient) Close() error {
 	c.cancel()
 	return nil
@@ -509,6 +577,16 @@ func rpcErrorOf(err error) *mcp.RPCError {
 		return re
 	}
 	return nil
+}
+
+// errMethodNotFound reports whether err is a JSON-RPC "method not
+// found" error: the signal that an upstream does not implement an
+// optional method such as skills/list.
+func errMethodNotFound(err error) bool {
+	if re := rpcErrorOf(err); re != nil {
+		return re.Code == mcp.ErrMethodNotFound
+	}
+	return false
 }
 
 // StatelessInfo is optionally implemented by upstream clients that can
@@ -912,6 +990,37 @@ func (c *streamableHTTPClient) CallTool(ctx context.Context, name string, args m
 		return nil, err
 	}
 	var out mcp.CallToolResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return &out, nil
+}
+
+func (c *streamableHTTPClient) ListSkills(ctx context.Context) ([]mcp.Skill, error) {
+	resp, err := c.do(ctx, "skills/list", "", nil)
+	if err != nil {
+		if errMethodNotFound(err) {
+			return nil, nil // skills unsupported: not an error
+		}
+		c.healthy.Store(false)
+		return nil, err
+	}
+	var out mcp.SkillsListResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out.Skills, nil
+}
+
+func (c *streamableHTTPClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
+	resp, err := c.do(ctx, "resources/read", "", mcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	var out mcp.ReadResourceResult
 	if err := json.Unmarshal(resp.Result, &out); err != nil {
 		return nil, err
 	}

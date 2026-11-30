@@ -133,13 +133,20 @@ func validateCmd() *cobra.Command {
 					continue
 				}
 				tools, err := c.ListTools(ctx)
-				_ = c.Close()
 				if err != nil {
 					fmt.Printf("✗ %-20s tools/list: %v\n", u.Name, err)
+					_ = c.Close()
 					ok = false
 					continue
 				}
-				fmt.Printf("✓ %-20s %d tools\n", u.Name, len(tools))
+				skills, err := c.ListSkills(ctx)
+				_ = c.Close()
+				if err != nil {
+					fmt.Printf("✗ %-20s skills/list: %v\n", u.Name, err)
+					ok = false
+					continue
+				}
+				fmt.Printf("✓ %-20s %d tools, %d skills\n", u.Name, len(tools), len(skills))
 			}
 			fmt.Printf("%d routes, %d upstreams\n", len(cfg.Routes), len(cfg.Upstreams))
 			if !ok {

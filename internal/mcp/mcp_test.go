@@ -107,3 +107,72 @@ func TestDiscoverResultParsing(t *testing.T) {
 		t.Errorf("cache hints = %d/%q", d.TTLMs, d.CacheScope)
 	}
 }
+
+func TestCapabilitiesMarshalKeepsEmptyObjects(t *testing.T) {
+	// An empty-but-set capability advertises support and must survive
+	// marshaling; a nil one stays omitted.
+	raw, err := json.Marshal(Capabilities{Tools: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"tools":{}}` {
+		t.Errorf("capabilities = %s, want {\"tools\":{}}", raw)
+	}
+	raw, err = json.Marshal(Capabilities{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{}` {
+		t.Errorf("capabilities = %s, want {}", raw)
+	}
+}
+
+func TestSkillResourcesJSON(t *testing.T) {
+	// A file list round-trips.
+	var r SkillResources
+	if err := json.Unmarshal([]byte(`[{"uri":"skill://x/SKILL.md","digest":"sha256:aa","size":10}]`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Dynamic || len(r.Files) != 1 || r.Files[0].Size != 10 {
+		t.Errorf("resources = %+v", r)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r2 SkillResources
+	if err := json.Unmarshal(raw, &r2); err != nil {
+		t.Fatal(err)
+	}
+	if r2.Dynamic || len(r2.Files) != 1 {
+		t.Errorf("round-trip = %+v", r2)
+	}
+	// The string "dynamic" round-trips too.
+	if err := json.Unmarshal([]byte(`"dynamic"`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Dynamic {
+		t.Errorf("resources = %+v, want dynamic", r)
+	}
+	raw, err = json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `"dynamic"` {
+		t.Errorf("dynamic = %s", raw)
+	}
+	// Anything else is rejected.
+	if err := json.Unmarshal([]byte(`"other"`), &r); err == nil {
+		t.Error("expected error for resources \"other\"")
+	}
+}
+
+func TestSkillName(t *testing.T) {
+	s := Skill{Frontmatter: map[string]any{"name": "pdf", "description": "d"}}
+	if s.SkillName() != "pdf" {
+		t.Errorf("SkillName = %q", s.SkillName())
+	}
+	if (Skill{}).SkillName() != "" {
+		t.Error("empty skill should have no name")
+	}
+}

@@ -226,6 +226,145 @@ type Capabilities struct {
 	Extensions map[string]any `json:"extensions,omitempty"`
 }
 
+// MarshalJSON emits a capability key when its map is non-nil — even
+// when empty, since an empty object advertises support — and omits nil
+// maps. (With plain `omitempty` an empty-but-set map would be dropped,
+// so a server that set Tools to {} would silently advertise no tools.)
+func (c Capabilities) MarshalJSON() ([]byte, error) {
+	out := map[string]any{}
+	if c.Tools != nil {
+		out["tools"] = c.Tools
+	}
+	if c.Resources != nil {
+		out["resources"] = c.Resources
+	}
+	if c.Prompts != nil {
+		out["prompts"] = c.Prompts
+	}
+	if c.Extensions != nil {
+		out["extensions"] = c.Extensions
+	}
+	return json.Marshal(out)
+}
+
+// SkillsExtensionID is the extension identifier for Skills over MCP
+// (SEP-2640, final): io.modelcontextprotocol/skills. A server that
+// declares it must also declare the resources capability and implement
+// skills/list and skills/get; skill files are served through
+// resources/read.
+const SkillsExtensionID = "io.modelcontextprotocol/skills"
+
+// SkillResource is one file in a skill's manifest: its resource URI,
+// sha256 digest, and byte size (SEP-2640).
+type SkillResource struct {
+	URI    string `json:"uri"`
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+}
+
+// SkillResources is a skill's file manifest: either the complete list
+// of files, or the string "dynamic" when the server computes the list
+// per request (SEP-2640).
+type SkillResources struct {
+	Dynamic bool
+	Files   []SkillResource
+}
+
+// UnmarshalJSON accepts either a file list or the string "dynamic".
+func (r *SkillResources) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		if s != "dynamic" {
+			return fmt.Errorf("skill resources must be a file list or \"dynamic\"")
+		}
+		r.Dynamic = true
+		r.Files = nil
+		return nil
+	}
+	var files []SkillResource
+	if err := json.Unmarshal(data, &files); err != nil {
+		return err
+	}
+	r.Dynamic = false
+	r.Files = files
+	return nil
+}
+
+// MarshalJSON writes "dynamic" or the file list.
+func (r SkillResources) MarshalJSON() ([]byte, error) {
+	if r.Dynamic {
+		return json.Marshal("dynamic")
+	}
+	if r.Files == nil {
+		return json.Marshal([]SkillResource{})
+	}
+	return json.Marshal(r.Files)
+}
+
+// Skill is one entry returned by skills/list or skills/get (SEP-2640):
+// the URI of its SKILL.md, the SKILL.md frontmatter (name and
+// description required), and the manifest of its files.
+type Skill struct {
+	URI         string         `json:"uri"`
+	Frontmatter map[string]any `json:"frontmatter"`
+	Resources   SkillResources `json:"resources,omitempty"`
+}
+
+// SkillName returns the skill's name from its frontmatter.
+func (s Skill) SkillName() string {
+	if s.Frontmatter == nil {
+		return ""
+	}
+	name, _ := s.Frontmatter["name"].(string)
+	return name
+}
+
+// SkillsListResult is the result of skills/list. ResultType, TTLMs and
+// CacheScope are stateless-era (2026-07-28) fields; legacy servers omit
+// them, and a missing ResultType means "complete".
+type SkillsListResult struct {
+	Skills     []Skill `json:"skills"`
+	ResultType string  `json:"resultType,omitempty"`
+	TTLMs      int64   `json:"ttlMs,omitempty"`
+	CacheScope string  `json:"cacheScope,omitempty"`
+}
+
+// GetSkillParams are the parameters of skills/get: the URI of the
+// skill's SKILL.md.
+type GetSkillParams struct {
+	URI string `json:"uri"`
+}
+
+// Resource is an MCP resource definition.
+type Resource struct {
+	URI      string `json:"uri"`
+	Name     string `json:"name,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
+// ResourcesListResult is the result of resources/list.
+type ResourcesListResult struct {
+	Resources []Resource `json:"resources"`
+}
+
+// ReadResourceParams are the parameters of resources/read.
+type ReadResourceParams struct {
+	URI string `json:"uri"`
+}
+
+// ResourceContent is one item of a resources/read result.
+type ResourceContent struct {
+	URI      string `json:"uri"`
+	MimeType string `json:"mimeType,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Blob     string `json:"blob,omitempty"`
+}
+
+// ReadResourceResult is the result of resources/read.
+type ReadResourceResult struct {
+	Contents []ResourceContent `json:"contents"`
+}
+
 // Tool is an MCP tool definition.
 type Tool struct {
 	Name        string         `json:"name"`

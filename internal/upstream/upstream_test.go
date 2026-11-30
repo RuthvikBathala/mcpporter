@@ -32,6 +32,22 @@ func TestHelperProcess(t *testing.T) {
 		w.Write(append(resp, '\n'))
 		w.Flush()
 	}
+	respondErr := func(id any, code int, msg string) {
+		resp, _ := json.Marshal(mcp.Response{
+			JSONRPC: "2.0", ID: id,
+			Error: &mcp.RPCError{Code: code, Message: msg},
+		})
+		w.Write(append(resp, '\n'))
+		w.Flush()
+	}
+	fakeSkill := mcp.Skill{
+		URI:         "skill://echo-guide/SKILL.md",
+		Frontmatter: map[string]any{"name": "echo-guide", "description": "How to use echo."},
+		Resources: mcp.SkillResources{Files: []mcp.SkillResource{
+			{URI: "skill://echo-guide/SKILL.md", Digest: "sha256:cc", Size: 42},
+		}},
+	}
+	skillsEnabled := os.Getenv("GO_HELPER_NO_SKILLS") != "1"
 	for sc.Scan() {
 		var req mcp.Request
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
@@ -50,6 +66,18 @@ func TestHelperProcess(t *testing.T) {
 			respond(req.ID, mcp.ToolsListResult{Tools: []mcp.Tool{
 				{Name: "echo", Description: "echoes input", InputSchema: map[string]any{"type": "object"}},
 			}})
+		case "skills/list":
+			if !skillsEnabled {
+				respondErr(req.ID, mcp.ErrMethodNotFound, "method not found")
+				continue
+			}
+			respond(req.ID, mcp.SkillsListResult{Skills: []mcp.Skill{fakeSkill}})
+		case "skills/get":
+			respond(req.ID, fakeSkill)
+		case "resources/read":
+			respond(req.ID, mcp.ReadResourceResult{Contents: []mcp.ResourceContent{
+				{URI: "skill://echo-guide/SKILL.md", MimeType: "text/markdown", Text: "# Echo guide\n"},
+			}})
 		case "tools/call":
 			var p mcp.CallToolParams
 			_ = json.Unmarshal(req.Params, &p)
@@ -65,6 +93,8 @@ func TestHelperProcess(t *testing.T) {
 				continue
 			}
 			respond(req.ID, mcp.TextResult(fmt.Sprintf("echo:%v", p.Arguments["text"])))
+		default:
+			respondErr(req.ID, mcp.ErrMethodNotFound, "method not found")
 		}
 	}
 	os.Exit(0)
@@ -129,6 +159,57 @@ func TestStdioCallToolError(t *testing.T) {
 	}
 }
 
+func TestStdioSkills(t *testing.T) {
+	c := newFakeStdio(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	skills, err := c.ListSkills(ctx)
+	if err != nil {
+		t.Fatalf("ListSkills: %v", err)
+	}
+	if len(skills) != 1 || skills[0].SkillName() != "echo-guide" {
+		t.Fatalf("skills = %+v", skills)
+	}
+	if len(skills[0].Resources.Files) != 1 || skills[0].Resources.Files[0].Digest != "sha256:cc" {
+		t.Errorf("skill manifest = %+v", skills[0].Resources)
+	}
+	res, err := c.ReadResource(ctx, "skill://echo-guide/SKILL.md")
+	if err != nil {
+		t.Fatalf("ReadResource: %v", err)
+	}
+	if len(res.Contents) != 1 || res.Contents[0].Text != "# Echo guide\n" {
+		t.Errorf("contents = %+v", res.Contents)
+	}
+}
+
+func TestStdioSkillsUnsupported(t *testing.T) {
+	// A server without skills support answers skills/list with
+	// method-not-found; the client reports an empty list, not an error.
+	c, err := NewStdio(os.Args[0], []string{"-test.run=TestHelperProcess"}, map[string]string{
+		"GO_WANT_HELPER_PROCESS": "1",
+		"GO_HELPER_NO_SKILLS":    "1",
+	})
+	if err != nil {
+		t.Fatalf("NewStdio: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	skills, err := c.ListSkills(ctx)
+	if err != nil {
+		t.Fatalf("ListSkills on a skills-less server must not error: %v", err)
+	}
+	if len(skills) != 0 {
+		t.Errorf("skills = %+v, want empty", skills)
+	}
+}
+
 // reqRecorder captures the headers of the last request a fake server
 // handled, safe for concurrent use by handler goroutines.
 type reqRecorder struct {
@@ -179,6 +260,18 @@ func fakeStreamableServer(t *testing.T, stream bool) (*httptest.Server, *reqReco
 				ServerInfo: mcp.ServerInfo{Name: "fake-streamable", Version: "0.0.1"}}
 		case "tools/list":
 			result = mcp.ToolsListResult{Tools: []mcp.Tool{{Name: "ping", InputSchema: map[string]any{}}}}
+		case "skills/list":
+			result = mcp.SkillsListResult{Skills: []mcp.Skill{{
+				URI:         "skill://ping-guide/SKILL.md",
+				Frontmatter: map[string]any{"name": "ping-guide", "description": "How to use ping."},
+				Resources: mcp.SkillResources{Files: []mcp.SkillResource{
+					{URI: "skill://ping-guide/SKILL.md", Digest: "sha256:dd", Size: 24},
+				}},
+			}}}
+		case "resources/read":
+			result = mcp.ReadResourceResult{Contents: []mcp.ResourceContent{
+				{URI: "skill://ping-guide/SKILL.md", MimeType: "text/markdown", Text: "# Ping guide\n"},
+			}}
 		case "tools/call":
 			var p mcp.CallToolParams
 			_ = json.Unmarshal(req.Params, &p)
@@ -250,6 +343,20 @@ func exerciseStreamable(t *testing.T, stream bool) {
 	}
 	if _, err := c.CallTool(ctx, "boom", nil); err == nil {
 		t.Error("expected error from boom tool")
+	}
+	skills, err := c.ListSkills(ctx)
+	if err != nil {
+		t.Fatalf("ListSkills: %v", err)
+	}
+	if len(skills) != 1 || skills[0].SkillName() != "ping-guide" {
+		t.Fatalf("skills = %+v", skills)
+	}
+	read, err := c.ReadResource(ctx, "skill://ping-guide/SKILL.md")
+	if err != nil {
+		t.Fatalf("ReadResource: %v", err)
+	}
+	if len(read.Contents) != 1 || read.Contents[0].Text != "# Ping guide\n" {
+		t.Errorf("contents = %+v", read.Contents)
 	}
 }
 
@@ -331,5 +438,14 @@ func TestSSEClient(t *testing.T) {
 	}
 	if !strings.Contains(res.Content[0].Text, "pong") {
 		t.Errorf("result = %+v", res)
+	}
+	// The fake SSE server implements no skills methods: ListSkills
+	// reports an empty list rather than failing.
+	skills, err := c.ListSkills(ctx)
+	if err != nil {
+		t.Fatalf("ListSkills: %v", err)
+	}
+	if len(skills) != 0 {
+		t.Errorf("skills = %+v, want empty", skills)
 	}
 }
