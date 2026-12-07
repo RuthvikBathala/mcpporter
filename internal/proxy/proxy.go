@@ -50,18 +50,23 @@ type skillFileRef struct {
 type Gateway struct {
 	cfg        *config.Config
 	clients    map[string]upstream.Client
-	mu         sync.RWMutex // guards tools, toolDefs, skills, skillDefs, skillFiles
+	mu         sync.RWMutex // guards tools, toolDefs, skills, skillDefs, skillFiles, tasks
 	tools      map[string]toolRef
 	toolDefs   map[string]mcp.Tool
 	skills     map[string]skillRef
 	skillDefs  map[string]mcp.Skill
 	skillFiles map[string]skillFileRef
-	cache      *cache.Cache
-	audit      *audit.Logger
-	limiters   map[string]*ratelimit.Limiter // keyed by route pattern
-	started    time.Time
-	version    string
-	debug      bool
+	// tasks maps a task id to the upstream that created it (SEP-2663).
+	// Only tasks returned by the gateway's own tools/call are known;
+	// a restart clears the registry, so pre-restart tasks must be
+	// re-created by calling the tool again.
+	tasks    map[string]string
+	cache    *cache.Cache
+	audit    *audit.Logger
+	limiters map[string]*ratelimit.Limiter // keyed by route pattern
+	started  time.Time
+	version  string
+	debug    bool
 }
 
 // New builds a gateway from cfg. Upstream clients are dialed lazily by
@@ -74,6 +79,7 @@ func New(cfg *config.Config, auditLog *audit.Logger, version string) *Gateway {
 		skillDefs:  map[string]mcp.Skill{},
 		skills:     map[string]skillRef{},
 		skillFiles: map[string]skillFileRef{},
+		tasks:      map[string]string{},
 		cache:      cache.New(),
 		audit:      auditLog,
 		limiters:   map[string]*ratelimit.Limiter{},
@@ -385,6 +391,10 @@ func (g *Gateway) handleRequest(ctx context.Context, req *mcp.Request, client st
 					// gateway serves skill files through resources/read
 					// but does not implement resources/directory/read.
 					mcp.SkillsExtensionID: map[string]any{},
+					// Tasks (SEP-2663): the gateway passes task
+					// handles from upstreams through and implements
+					// tasks/get, tasks/cancel, and tasks/update.
+					mcp.TasksExtensionID: map[string]any{},
 				},
 			},
 		})
@@ -394,6 +404,12 @@ func (g *Gateway) handleRequest(ctx context.Context, req *mcp.Request, client st
 		return g.handleToolsList(req)
 	case "tools/call":
 		return g.handleToolsCall(ctx, req, client)
+	case "tasks/get":
+		return g.handleTasksGet(ctx, req)
+	case "tasks/cancel":
+		return g.handleTasksCancel(ctx, req)
+	case "tasks/update":
+		return g.handleTasksUpdate(ctx, req)
 	case "skills/list":
 		return g.handleSkillsList(req)
 	case "skills/get":
@@ -494,6 +510,72 @@ func (g *Gateway) handleResourcesRead(ctx context.Context, req *mcp.Request) *mc
 	return mcp.NewResultResponse(req.ID, result)
 }
 
+// taskUpstream returns the upstream client that created taskID, or
+// false when the gateway never handed out that task id.
+func (g *Gateway) taskUpstream(taskID string) (upstream.Client, bool) {
+	g.mu.RLock()
+	name, ok := g.tasks[taskID]
+	g.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	c, ok := g.clients[name]
+	return c, ok
+}
+
+// handleTasksGet polls a background task through the upstream that
+// created it (SEP-2663).
+func (g *Gateway) handleTasksGet(ctx context.Context, req *mcp.Request) *mcp.Response {
+	var params mcp.GetTaskParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "invalid params: "+err.Error())
+	}
+	c, ok := g.taskUpstream(params.TaskID)
+	if !ok {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "unknown task: "+params.TaskID)
+	}
+	result, err := c.GetTask(ctx, params.TaskID)
+	if err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInternal, "upstream error: "+err.Error())
+	}
+	return mcp.NewResultResponse(req.ID, result)
+}
+
+// handleTasksCancel cancels a background task (SEP-2663).
+func (g *Gateway) handleTasksCancel(ctx context.Context, req *mcp.Request) *mcp.Response {
+	var params mcp.CancelTaskParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "invalid params: "+err.Error())
+	}
+	c, ok := g.taskUpstream(params.TaskID)
+	if !ok {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "unknown task: "+params.TaskID)
+	}
+	result, err := c.CancelTask(ctx, params.TaskID)
+	if err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInternal, "upstream error: "+err.Error())
+	}
+	return mcp.NewResultResponse(req.ID, result)
+}
+
+// handleTasksUpdate sends new input to a task waiting on input
+// (SEP-2663).
+func (g *Gateway) handleTasksUpdate(ctx context.Context, req *mcp.Request) *mcp.Response {
+	var params mcp.UpdateTaskParams
+	if err := json.Unmarshal(req.Params, &params); err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "invalid params: "+err.Error())
+	}
+	c, ok := g.taskUpstream(params.TaskID)
+	if !ok {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInvalidParams, "unknown task: "+params.TaskID)
+	}
+	result, err := c.UpdateTask(ctx, params.TaskID, params.Input)
+	if err != nil {
+		return mcp.NewErrorResponse(req.ID, mcp.ErrInternal, "upstream error: "+err.Error())
+	}
+	return mcp.NewResultResponse(req.ID, result)
+}
+
 // mimeTypeForSkillFile guesses a resource's MIME type from its file
 // extension; unknown extensions report no MIME type.
 func mimeTypeForSkillFile(uri string) string {
@@ -567,6 +649,24 @@ func (g *Gateway) handleToolsCall(ctx context.Context, req *mcp.Request, clientI
 		g.audit.Log(auditEntry)
 		return mcp.NewErrorResponse(req.ID, mcp.ErrInternal, "upstream error: "+err.Error())
 	}
+
+	// A task handle (SEP-2663) is not a result: register it so the
+	// client can poll it with tasks/get, never cache it (the handle
+	// is single-use state, not a reusable answer), and pass it
+	// through untouched.
+	if result.IsTask() {
+		g.mu.Lock()
+		g.tasks[result.TaskID] = ref.upstream
+		g.mu.Unlock()
+		auditEntry.Status = "task"
+		g.audit.Log(auditEntry)
+		raw, merr := json.Marshal(result)
+		if merr != nil {
+			return mcp.NewErrorResponse(req.ID, mcp.ErrInternal, "marshal error: "+merr.Error())
+		}
+		return &mcp.Response{JSONRPC: "2.0", ID: req.ID, Result: raw}
+	}
+
 	auditEntry.Status = "ok"
 	g.audit.Log(auditEntry)
 
@@ -618,6 +718,14 @@ func (g *Gateway) SkillCount() int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return len(g.skills)
+}
+
+// TaskCount returns the number of background tasks the gateway is
+// currently tracking (SEP-2663).
+func (g *Gateway) TaskCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.tasks)
 }
 
 // Uptime returns how long the gateway has been running.

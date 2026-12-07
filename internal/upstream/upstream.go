@@ -35,6 +35,12 @@ type Client interface {
 	// ListSkills returns the upstream's skills (SEP-2640). Upstreams
 	// without skills support return an empty list and no error.
 	ListSkills(ctx context.Context) ([]mcp.Skill, error)
+	// GetTask polls a background task created by tools/call (SEP-2663).
+	GetTask(ctx context.Context, taskID string) (*mcp.TaskResult, error)
+	// CancelTask cancels a background task (SEP-2663).
+	CancelTask(ctx context.Context, taskID string) (*mcp.TaskResult, error)
+	// UpdateTask sends new input to a task waiting on input (SEP-2663).
+	UpdateTask(ctx context.Context, taskID string, input map[string]any) (*mcp.TaskResult, error)
 	// ReadResource reads one resource by URI. Skill files are served
 	// through resources/read (SEP-2640).
 	ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error)
@@ -98,6 +104,15 @@ func (p *pending) failAll(err error) {
 		}
 		delete(p.waiters, id)
 	}
+}
+
+// decodeTaskResult unmarshals a tasks/* response into a TaskResult.
+func decodeTaskResult(resp *mcp.Response) (*mcp.TaskResult, error) {
+	var out mcp.TaskResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // roundTrip sends req and waits for the matching response.
@@ -273,6 +288,51 @@ func (c *stdioClient) ListSkills(ctx context.Context) ([]mcp.Skill, error) {
 	}
 	c.healthy.Store(true)
 	return out.Skills, nil
+}
+
+// GetTask polls a background task (SEP-2663).
+func (c *stdioClient) GetTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "tasks/get", mcp.GetTaskParams{TaskID: taskID})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
+}
+
+// CancelTask cancels a background task (SEP-2663).
+func (c *stdioClient) CancelTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "tasks/cancel", mcp.CancelTaskParams{TaskID: taskID})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
+}
+
+// UpdateTask sends new input to a task waiting on input (SEP-2663).
+func (c *stdioClient) UpdateTask(ctx context.Context, taskID string, input map[string]any) (*mcp.TaskResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "tasks/update", mcp.UpdateTaskParams{TaskID: taskID, Input: input})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
 }
 
 func (c *stdioClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
@@ -499,6 +559,51 @@ func (c *sseClient) ListSkills(ctx context.Context) ([]mcp.Skill, error) {
 	}
 	c.healthy.Store(true)
 	return out.Skills, nil
+}
+
+// GetTask polls a background task (SEP-2663).
+func (c *sseClient) GetTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "tasks/get", mcp.GetTaskParams{TaskID: taskID})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
+}
+
+// CancelTask cancels a background task (SEP-2663).
+func (c *sseClient) CancelTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "tasks/cancel", mcp.CancelTaskParams{TaskID: taskID})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
+}
+
+// UpdateTask sends new input to a task waiting on input (SEP-2663).
+func (c *sseClient) UpdateTask(ctx context.Context, taskID string, input map[string]any) (*mcp.TaskResult, error) {
+	resp, err := roundTrip(ctx, c.pending, c.send, "tasks/update", mcp.UpdateTaskParams{TaskID: taskID, Input: input})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
 }
 
 func (c *sseClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
@@ -1012,6 +1117,53 @@ func (c *streamableHTTPClient) ListSkills(ctx context.Context) ([]mcp.Skill, err
 	}
 	c.healthy.Store(true)
 	return out.Skills, nil
+}
+
+// GetTask polls a background task (SEP-2663). The task id travels as
+// the Mcp-Name routing header in the stateless era (SEP-2243), so a
+// load balancer can route the poll to the instance holding the task.
+func (c *streamableHTTPClient) GetTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	resp, err := c.do(ctx, "tasks/get", taskID, mcp.GetTaskParams{TaskID: taskID})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
+}
+
+// CancelTask cancels a background task (SEP-2663).
+func (c *streamableHTTPClient) CancelTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	resp, err := c.do(ctx, "tasks/cancel", taskID, mcp.CancelTaskParams{TaskID: taskID})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
+}
+
+// UpdateTask sends new input to a task waiting on input (SEP-2663).
+func (c *streamableHTTPClient) UpdateTask(ctx context.Context, taskID string, input map[string]any) (*mcp.TaskResult, error) {
+	resp, err := c.do(ctx, "tasks/update", taskID, mcp.UpdateTaskParams{TaskID: taskID, Input: input})
+	if err != nil {
+		c.healthy.Store(false)
+		return nil, err
+	}
+	out, err := decodeTaskResult(resp)
+	if err != nil {
+		return nil, err
+	}
+	c.healthy.Store(true)
+	return out, nil
 }
 
 func (c *streamableHTTPClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {

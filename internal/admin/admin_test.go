@@ -16,6 +16,7 @@ func (fakeProvider) Version() string         { return "test-1.0" }
 func (fakeProvider) Uptime() time.Duration   { return 90 * time.Second }
 func (fakeProvider) ToolCount() int          { return 7 }
 func (fakeProvider) SkillCount() int         { return 2 }
+func (fakeProvider) TaskCount() int          { return 1 }
 func (fakeProvider) CacheStats() cache.Stats { return cache.Stats{Hits: 3, Misses: 1, Size: 2} }
 func (fakeProvider) UpstreamHealth() map[string]bool {
 	return map[string]bool{"demo": true, "down": false}

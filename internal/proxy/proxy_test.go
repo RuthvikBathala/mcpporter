@@ -18,6 +18,7 @@ type mockClient struct {
 	tools     []mcp.Tool
 	skills    []mcp.Skill
 	resources map[string]*mcp.ReadResourceResult // keyed by upstream URI
+	tasks     map[string]*mcp.TaskResult         // keyed by task id
 	calls     int
 	healthy   bool
 }
@@ -31,10 +32,45 @@ func (m *mockClient) CallTool(ctx context.Context, name string, args map[string]
 	if name == "fail" {
 		return nil, errors.New("upstream failure")
 	}
+	if name == "slow" {
+		// A long-running tool: answer with a task handle (SEP-2663).
+		if m.tasks == nil {
+			m.tasks = map[string]*mcp.TaskResult{}
+		}
+		m.tasks["task-1"] = &mcp.TaskResult{TaskID: "task-1", Status: "working", PollIntervalMs: 100}
+		return &mcp.CallToolResult{
+			ResultType: "task", TaskID: "task-1", Status: "working", PollIntervalMs: 100,
+		}, nil
+	}
 	raw, _ := json.Marshal(args)
 	return mcp.TextResult("called:" + name + ":" + string(raw)), nil
 }
 func (m *mockClient) ListSkills(ctx context.Context) ([]mcp.Skill, error) { return m.skills, nil }
+func (m *mockClient) GetTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	res, ok := m.tasks[taskID]
+	if !ok {
+		return nil, errors.New("unknown task: " + taskID)
+	}
+	return res, nil
+}
+func (m *mockClient) CancelTask(ctx context.Context, taskID string) (*mcp.TaskResult, error) {
+	res, ok := m.tasks[taskID]
+	if !ok {
+		return nil, errors.New("unknown task: " + taskID)
+	}
+	res.Status = "cancelled"
+	return res, nil
+}
+func (m *mockClient) UpdateTask(ctx context.Context, taskID string, input map[string]any) (*mcp.TaskResult, error) {
+	res, ok := m.tasks[taskID]
+	if !ok {
+		return nil, errors.New("unknown task: " + taskID)
+	}
+	raw, _ := json.Marshal(mcp.TextResult("updated"))
+	res.Status = "completed"
+	res.Result = raw
+	return res, nil
+}
 func (m *mockClient) ReadResource(ctx context.Context, uri string) (*mcp.ReadResourceResult, error) {
 	if m.resources == nil {
 		return nil, errors.New("no resources")
@@ -480,5 +516,152 @@ func TestSkillNameSanitization(t *testing.T) {
 	}
 	if got := gatewaySkillName("!!!", "pdf"); got != "upstream-pdf" {
 		t.Errorf("gatewaySkillName = %q", got)
+	}
+}
+
+func taskTestClients() map[string]*mockClient {
+	return map[string]*mockClient{
+		"demo": {tools: []mcp.Tool{
+			{Name: "slow", InputSchema: map[string]any{}},
+		}, healthy: true},
+	}
+}
+
+// taskTestConfig routes demo__slow through a caching route: task
+// handles must never be served from (or stored in) that cache.
+func taskTestConfig() *config.Config {
+	return &config.Config{
+		Gate:      config.GateConfig{Name: "test"},
+		Upstreams: []config.UpstreamConfig{{Name: "demo", Transport: "stdio", Command: "x"}},
+		Routes: []config.RouteConfig{
+			{Pattern: "demo__slow", Upstream: "demo", Cache: true, CacheTTL: "1m"},
+		},
+	}
+}
+
+func taskRequest(id any, method, taskID string, input map[string]any) *mcp.Request {
+	var params any
+	switch method {
+	case "tasks/update":
+		params = mcp.UpdateTaskParams{TaskID: taskID, Input: input}
+	case "tasks/cancel":
+		params = mcp.CancelTaskParams{TaskID: taskID}
+	default:
+		params = mcp.GetTaskParams{TaskID: taskID}
+	}
+	raw, _ := json.Marshal(params)
+	return &mcp.Request{JSONRPC: "2.0", ID: id, Method: method, Params: raw}
+}
+
+func TestToolsCallReturnsTaskHandle(t *testing.T) {
+	clients := taskTestClients()
+	gw := newTestGateway(t, taskTestConfig(), clients)
+	ctx := context.Background()
+
+	resp := gw.handleRequest(ctx, callRequest(1, "demo__slow", nil), "test")
+	if resp.Error != nil {
+		t.Fatalf("tools/call: %v", resp.Error)
+	}
+	var out mcp.CallToolResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.IsTask() || out.TaskID != "task-1" || out.Status != "working" {
+		t.Errorf("task handle = %+v, want task-1/working", out)
+	}
+	if got := gw.TaskCount(); got != 1 {
+		t.Errorf("TaskCount = %d, want 1", got)
+	}
+
+	// A second identical call must reach the upstream again: task
+	// handles are never cached.
+	resp = gw.handleRequest(ctx, callRequest(2, "demo__slow", nil), "test")
+	if resp.Error != nil {
+		t.Fatalf("tools/call 2: %v", resp.Error)
+	}
+	if clients["demo"].calls != 2 {
+		t.Errorf("upstream calls = %d, want 2 (task handles must not be cached)", clients["demo"].calls)
+	}
+}
+
+func TestTasksGetPollsOwningUpstream(t *testing.T) {
+	clients := taskTestClients()
+	gw := newTestGateway(t, taskTestConfig(), clients)
+	ctx := context.Background()
+	gw.handleRequest(ctx, callRequest(1, "demo__slow", nil), "test")
+
+	resp := gw.handleRequest(ctx, taskRequest(2, "tasks/get", "task-1", nil), "test")
+	if resp.Error != nil {
+		t.Fatalf("tasks/get: %v", resp.Error)
+	}
+	var out mcp.TaskResult
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.TaskID != "task-1" || out.Status != "working" {
+		t.Errorf("tasks/get = %+v, want task-1/working", out)
+	}
+
+	// Once the upstream completes the task, polling returns the result.
+	clients["demo"].tasks["task-1"].Status = "completed"
+	raw, _ := json.Marshal(mcp.TextResult("done"))
+	clients["demo"].tasks["task-1"].Result = raw
+	resp = gw.handleRequest(ctx, taskRequest(3, "tasks/get", "task-1", nil), "test")
+	if resp.Error != nil {
+		t.Fatalf("tasks/get completed: %v", resp.Error)
+	}
+	_ = json.Unmarshal(resp.Result, &out)
+	if out.Status != "completed" || out.Result == nil {
+		t.Errorf("completed task = %+v, want completed with result", out)
+	}
+}
+
+func TestTasksUnknownIDRejected(t *testing.T) {
+	gw := newTestGateway(t, taskTestConfig(), taskTestClients())
+	for _, method := range []string{"tasks/get", "tasks/cancel", "tasks/update"} {
+		resp := gw.handleRequest(context.Background(), taskRequest(1, method, "nope", nil), "test")
+		if resp.Error == nil {
+			t.Errorf("%s with unknown task id: want error, got %+v", method, resp.Result)
+		}
+	}
+}
+
+func TestTasksCancelAndUpdate(t *testing.T) {
+	clients := taskTestClients()
+	gw := newTestGateway(t, taskTestConfig(), clients)
+	ctx := context.Background()
+	gw.handleRequest(ctx, callRequest(1, "demo__slow", nil), "test")
+
+	resp := gw.handleRequest(ctx, taskRequest(2, "tasks/cancel", "task-1", nil), "test")
+	if resp.Error != nil {
+		t.Fatalf("tasks/cancel: %v", resp.Error)
+	}
+	var out mcp.TaskResult
+	_ = json.Unmarshal(resp.Result, &out)
+	if out.Status != "cancelled" {
+		t.Errorf("cancelled task status = %q, want cancelled", out.Status)
+	}
+
+	// A fresh task can take new input while waiting.
+	gw.handleRequest(ctx, callRequest(3, "demo__slow", nil), "test")
+	resp = gw.handleRequest(ctx, taskRequest(4, "tasks/update", "task-1", map[string]any{"answer": "yes"}), "test")
+	if resp.Error != nil {
+		t.Fatalf("tasks/update: %v", resp.Error)
+	}
+	_ = json.Unmarshal(resp.Result, &out)
+	if out.Status != "completed" || out.Result == nil {
+		t.Errorf("updated task = %+v, want completed with result", out)
+	}
+}
+
+func TestInitializeAdvertisesTasks(t *testing.T) {
+	gw := newTestGateway(t, testConfig(), defaultClients())
+	resp := gw.handleRequest(context.Background(), &mcp.Request{JSONRPC: "2.0", ID: 1, Method: "initialize"}, "test")
+	var init mcp.InitializeResult
+	if err := json.Unmarshal(resp.Result, &init); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := init.Capabilities.Extensions[mcp.TasksExtensionID]; !ok {
+		t.Errorf("tasks extension missing from %+v", init.Capabilities.Extensions)
 	}
 }

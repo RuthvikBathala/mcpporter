@@ -107,6 +107,9 @@ func (f *fakeStatelessServer) handler(t *testing.T) http.Handler {
 			res := mcp.TextResult("pong")
 			res.ResultType = "complete"
 			writeResult(res)
+		case "tasks/get":
+			raw, _ := json.Marshal(mcp.TextResult("done"))
+			writeResult(mcp.TaskResult{TaskID: "task-42", Status: "completed", Result: raw})
 		default:
 			writeErr(mcp.ErrMethodNotFound, "Method not found: "+req.Method)
 		}
@@ -370,5 +373,66 @@ func TestStreamableHTTPModernErrorFallsBackToLegacyVersion(t *testing.T) {
 	want := []string{"server/discover", "initialize", "tools/list"}
 	if fmt.Sprint(methods) != fmt.Sprint(want) {
 		t.Errorf("methods = %v, want %v", methods, want)
+	}
+}
+
+// TestStreamableHTTPTasksGet: polling a task over Streamable HTTP
+// must carry the task id as the Mcp-Name routing header (SEP-2663 /
+// SEP-2243) and the per-request _meta envelope, and must decode the
+// completed tool result nested in the task result.
+func TestStreamableHTTPTasksGet(t *testing.T) {
+	fake := &fakeStatelessServer{}
+	srv := httptest.NewServer(fake.handler(t))
+	t.Cleanup(srv.Close)
+
+	c, err := NewStreamableHTTP(srv.URL+"/mcp", nil)
+	if err != nil {
+		t.Fatalf("NewStreamableHTTP: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := c.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	res, err := c.GetTask(ctx, "task-42")
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if res.TaskID != "task-42" || res.Status != "completed" {
+		t.Errorf("task = %+v, want task-42/completed", res)
+	}
+	var toolRes mcp.CallToolResult
+	if err := json.Unmarshal(res.Result, &toolRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(toolRes.Content) != 1 || toolRes.Content[0].Text != "done" {
+		t.Errorf("nested tool result = %+v", toolRes)
+	}
+
+	seen := fake.last("tasks/get")
+	if seen == nil {
+		t.Fatal("server never saw tasks/get")
+	}
+	if got := seen.header.Get("Mcp-Name"); got != "task-42" {
+		t.Errorf("Mcp-Name = %q, want task-42", got)
+	}
+	if got := seen.header.Get("Mcp-Method"); got != "tasks/get" {
+		t.Errorf("Mcp-Method = %q, want tasks/get", got)
+	}
+	if seen.meta[mcp.MetaProtocolVersion] != mcp.StatelessProtocolVersion {
+		t.Errorf("_meta protocolVersion = %v", seen.meta[mcp.MetaProtocolVersion])
+	}
+	// The gateway declares tasks support in its client capabilities,
+	// which is what lets a stateless server answer with task handles.
+	caps, ok := seen.meta[mcp.MetaClientCapabilities].(map[string]any)
+	if !ok {
+		t.Fatalf("_meta clientCapabilities = %#v", seen.meta[mcp.MetaClientCapabilities])
+	}
+	exts, ok := caps["extensions"].(map[string]any)
+	if !ok {
+		t.Fatalf("clientCapabilities.extensions = %#v", caps["extensions"])
+	}
+	if _, ok := exts[mcp.TasksExtensionID]; !ok {
+		t.Errorf("tasks extension not declared in client capabilities: %v", exts)
 	}
 }

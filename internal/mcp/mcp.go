@@ -66,12 +66,18 @@ type ClientCapabilities struct {
 
 // ClientMeta builds the _meta object a stateless request must carry:
 // the protocol version and client capabilities (required), plus the
-// client identity (SHOULD identify, per SEP-2575).
+// client identity (SHOULD identify, per SEP-2575). It declares
+// support for the Tasks extension (SEP-2663): a server may only
+// answer a tool call with a task handle when the client declared
+// support, so without this the gateway would never receive tasks
+// from stateless upstreams.
 func ClientMeta(version string) map[string]any {
 	return map[string]any{
-		MetaProtocolVersion:    version,
-		MetaClientCapabilities: ClientCapabilities{},
-		MetaClientInfo:         ClientInfo{Name: "mcpporter", Version: "0.1.0"},
+		MetaProtocolVersion: version,
+		MetaClientCapabilities: ClientCapabilities{Extensions: map[string]any{
+			TasksExtensionID: map[string]any{},
+		}},
+		MetaClientInfo: ClientInfo{Name: "mcpporter", Version: "0.1.0"},
 	}
 }
 
@@ -254,6 +260,14 @@ func (c Capabilities) MarshalJSON() ([]byte, error) {
 // resources/read.
 const SkillsExtensionID = "io.modelcontextprotocol/skills"
 
+// TasksExtensionID is the extension identifier for the Tasks
+// extension (SEP-2663, final): io.modelcontextprotocol/tasks. A
+// server that declares it may answer a tool call with a task handle
+// (resultType "task") instead of a result, and implements tasks/get,
+// tasks/cancel, and tasks/update so clients can poll, cancel, or
+// feed input to the running task.
+const TasksExtensionID = "io.modelcontextprotocol/tasks"
+
 // SkillResource is one file in a skill's manifest: its resource URI,
 // sha256 digest, and byte size (SEP-2640).
 type SkillResource struct {
@@ -396,11 +410,55 @@ type ContentBlock struct {
 
 // CallToolResult is the result of tools/call.
 type CallToolResult struct {
-	Content []ContentBlock `json:"content"`
+	Content []ContentBlock `json:"content,omitempty"`
 	IsError bool           `json:"isError,omitempty"`
 	// ResultType is a stateless-era (2026-07-28) field: "complete" for
 	// ordinary results; absent on legacy results, meaning "complete".
+	// "task" means the upstream is running the call in the background
+	// (SEP-2663) — see the Task* fields below.
 	ResultType string `json:"resultType,omitempty"`
+	// Task-handle fields, present when ResultType == "task": the id
+	// the client polls with tasks/get, the task's current status
+	// (working, input_required, completed, failed, cancelled), how
+	// often to poll, and how long the handle stays valid.
+	TaskID         string `json:"taskId,omitempty"`
+	Status         string `json:"status,omitempty"`
+	PollIntervalMs int64  `json:"pollIntervalMs,omitempty"`
+	TTLMs          int64  `json:"ttlMs,omitempty"`
+}
+
+// IsTask reports whether this result is a task handle (SEP-2663)
+// rather than a completed tool result.
+func (r *CallToolResult) IsTask() bool { return r.ResultType == "task" && r.TaskID != "" }
+
+// TaskResult is the result of tasks/get, tasks/cancel, or
+// tasks/update (SEP-2663). Result carries the completed tool result
+// (a CallToolResult) once Status is "completed"; it is absent while
+// the task is still working.
+type TaskResult struct {
+	TaskID         string          `json:"taskId"`
+	Status         string          `json:"status"`
+	PollIntervalMs int64           `json:"pollIntervalMs,omitempty"`
+	TTLMs          int64           `json:"ttlMs,omitempty"`
+	Result         json.RawMessage `json:"result,omitempty"`
+}
+
+// GetTaskParams are the parameters of tasks/get: the id from a task
+// handle returned by tools/call.
+type GetTaskParams struct {
+	TaskID string `json:"taskId"`
+}
+
+// CancelTaskParams are the parameters of tasks/cancel.
+type CancelTaskParams struct {
+	TaskID string `json:"taskId"`
+}
+
+// UpdateTaskParams are the parameters of tasks/update: new input for
+// a task waiting on input (status "input_required").
+type UpdateTaskParams struct {
+	TaskID string         `json:"taskId"`
+	Input  map[string]any `json:"input,omitempty"`
 }
 
 // TextResult is a convenience constructor for a single text block result.

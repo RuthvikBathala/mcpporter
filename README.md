@@ -23,7 +23,7 @@ mcpporter sits between your MCP clients and your upstream servers and fixes that
                                   /healthz /status
 ```
 
-- **One endpoint** — clients connect once; the gateway aggregates `tools/list` across all upstreams (with collision-safe `server__tool` prefixing), plus their Skills over MCP (`skills/list`, SEP-2640) as `server-skill` with the skill files served through `resources/read`.
+- **One endpoint** — clients connect once; the gateway aggregates `tools/list` across all upstreams (with collision-safe `server__tool` prefixing), plus their Skills over MCP (`skills/list`, SEP-2640) as `server-skill` with the skill files served through `resources/read`, and passes through background Tasks (SEP-2663) with `tasks/get` / `tasks/cancel` / `tasks/update`.
 - **Secrets stay server-side** — upstream API keys are injected from the gateway's environment (`${GITHUB_TOKEN}`); clients never hold them.
 - **Caching** — repeated tool calls are served from cache with per-route TTLs.
 - **Audit log** — every call is logged as JSONL (arguments are hashed, never stored raw).
@@ -148,13 +148,34 @@ printf '%s\n' \
 | /tmp/mcpporter serve --config examples/gate.yaml 2>/dev/null
 ```
 
+## Tasks (SEP-2663)
+
+Some tool calls take minutes — a build, a data export, an enrichment job. With the Tasks
+extension (final, generally available in Claude/Claude Code since 24 Nov 2026), the server
+answers at once with a task handle instead of blocking, and the client polls for the result.
+The gateway passes task handles through untouched:
+
+- `tools/call` may return `{"resultType":"task","taskId":"...","status":"working",
+  "pollIntervalMs":...}` instead of a result. The gateway registers the task id, never
+  caches the handle (it is single-use state, not a reusable answer), and returns it as-is.
+- `tasks/get` polls the task through the upstream that created it; a completed task carries
+  the tool result nested under `result`. `tasks/cancel` cancels it; `tasks/update` sends new
+  input to a task waiting on input (`input_required`).
+- The gateway advertises the `io.modelcontextprotocol/tasks` extension in `initialize` and
+  declares tasks support in its own client capabilities, so stateless upstreams may answer
+  it with task handles. Over Streamable HTTP the task id travels as the `Mcp-Name` routing
+  header, so a load balancer can route the poll to the instance holding the task.
+- `/status` reports the number of tasks currently tracked. Only tasks created through the
+  gateway's own `tools/call` are known, and the registry is in-memory: a gateway restart
+  clears it, so a pre-restart task must be re-created by calling the tool again.
+
 ## Admin API
 
 - `GET /healthz` → `{"ok":true}`
-- `GET /status` → version, uptime, tool and skill counts, per-upstream health, cache stats:
+- `GET /status` → version, uptime, tool, skill, and task counts, per-upstream health, cache stats:
 
 ```json
-{"version":"0.1.0","uptime":"2h3m4s","tools":42,"skills":3,
+{"version":"0.1.0","uptime":"2h3m4s","tools":42,"skills":3,"tasks":1,
  "upstreams":{"github":true,"remote":false},
  "cache":{"hits":120,"misses":35,"size":28}}
 ```
@@ -172,7 +193,7 @@ internal/
   proxy/            gateway core: aggregation, prefixing, routing, cache,
                     rate limiting, audit, debug redaction; Skills over MCP
                     aggregation (skills/list, skills/get, skill resources);
-                    stdio + HTTP serving
+                    Tasks pass-through (SEP-2663); stdio + HTTP serving
   cache/            TTL cache keyed by (tool, canonical args hash)
   audit/            append-only JSONL audit log (args hashed, never raw)
   ratelimit/        per-tool token buckets

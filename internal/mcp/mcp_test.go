@@ -176,3 +176,49 @@ func TestSkillName(t *testing.T) {
 		t.Error("empty skill should have no name")
 	}
 }
+
+func TestCallToolResultTaskHandleRoundTrip(t *testing.T) {
+	// A task handle (SEP-2663) must survive a JSON round trip through
+	// the gateway instead of being stripped to an empty result.
+	raw := []byte(`{"resultType":"task","taskId":"task-9","status":"working","pollIntervalMs":500,"ttlMs":60000}`)
+	var res CallToolResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsTask() || res.TaskID != "task-9" || res.Status != "working" || res.PollIntervalMs != 500 || res.TTLMs != 60000 {
+		t.Errorf("task handle = %+v", res)
+	}
+	out, err := json.Marshal(&res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back CallToolResult
+	if err := json.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.TaskID != "task-9" || !back.IsTask() {
+		t.Errorf("re-marshaled task handle = %s", out)
+	}
+	// An ordinary result is not a task.
+	if TextResult("ok").IsTask() {
+		t.Error("text result reports IsTask")
+	}
+}
+
+func TestTaskResultDecodesCompletedToolResult(t *testing.T) {
+	raw := []byte(`{"taskId":"task-9","status":"completed","result":{"content":[{"type":"text","text":"done"}]}}`)
+	var res TaskResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.TaskID != "task-9" || res.Status != "completed" || res.Result == nil {
+		t.Errorf("task result = %+v", res)
+	}
+	var toolRes CallToolResult
+	if err := json.Unmarshal(res.Result, &toolRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(toolRes.Content) != 1 || toolRes.Content[0].Text != "done" {
+		t.Errorf("nested tool result = %+v", toolRes)
+	}
+}
